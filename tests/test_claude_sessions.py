@@ -1,5 +1,5 @@
 """Tests for claude-sessions and install.py. Standard library only:
-python3 -m unittest discover -s tests -v"""
+python3 tests/run.py"""
 import importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,9 +35,11 @@ def write_session(root, profile, sid, cwd, title, branch="main", messages=(), ag
 
 
 def run(args, root, **env):
-    e = dict(os.environ, CLAUDE_SESSIONS_ROOT=root, PYTHONIOENCODING="utf-8", **env)
-    return subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True,
-                          encoding="utf-8", env=e, timeout=60)
+    # -I (isolated, as installs run it) ignores PYTHONIOENCODING, so ask for UTF-8 output with -X utf8.
+    # Otherwise Windows writes piped output in its ANSI code page (cp1252).
+    e = dict(os.environ, CLAUDE_SESSIONS_ROOT=root, **env)
+    return subprocess.run([sys.executable, "-I", "-X", "utf8", SCRIPT, *args], capture_output=True,
+                          text=True, encoding="utf-8", env=e, timeout=60)
 
 
 class Base(unittest.TestCase):
@@ -179,8 +181,9 @@ class TestResume(Base):
                 f"l = m.SourceFileLoader('cs', {SCRIPT!r}); cs = u.module_from_spec(u.spec_from_loader('cs', l)); l.exec_module(cs)\n"
                 "e = [x for x in cs.load_entries(cs.profiles(), type('A', (), dict(profile='work', days=None, older_than=None, repo=None))())][0]\n"
                 "cs.ensure_meta(e); cs.launch(e)\n")
-        env = dict(os.environ, CLAUDE_SESSIONS_ROOT=self.root, CLAUDE_SESSIONS_CLAUDE=claude, PYTHONIOENCODING="utf-8")
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
+        env = dict(os.environ, CLAUDE_SESSIONS_ROOT=self.root, CLAUDE_SESSIONS_CLAUDE=claude)
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", code], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(out) as f:
             got = json.load(f)
@@ -202,6 +205,7 @@ class TestInstaller(unittest.TestCase):
 
     def install(self, **extra):
         r = subprocess.run([sys.executable, "-I", INSTALLER], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
                            env=dict(self.env, **extra), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
@@ -219,7 +223,8 @@ class TestInstaller(unittest.TestCase):
     def test_installed_command_runs(self):
         self.install()
         cmd = os.path.join(self.bin, "claude-sessions.cmd" if WINDOWS else "claude-sessions")
-        r = subprocess.run([cmd, "--version"], capture_output=True, text=True, env=self.env, timeout=60)
+        r = subprocess.run([cmd, "--version"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=self.env, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("claude-sessions", r.stdout)
 
