@@ -120,7 +120,7 @@ To restore a session, move its files back into the profile folder; the paths are
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 tests/run.py
 ```
 
 The tests use only the standard library. GitHub Actions runs them on macOS, Linux and Windows.

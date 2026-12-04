@@ -21,7 +21,7 @@ Thanks for helping. Bug reports, fixes and small features are all welcome.
 3. Run the tests:
 
    ```bash
-   python3 -m unittest discover -s tests -v
+   python3 tests/run.py
    ```
 
 4. Try it on sample data without touching your real sessions: `CLAUDE_SESSIONS_ROOT` points the
