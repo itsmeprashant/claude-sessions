@@ -1,0 +1,12 @@
+{
+  "name": "claude-sessions",
+  "owner": { "name": "itsmeprashant" },
+  "description": "claude-sessions: browse, search, resume and clean up Claude Code sessions across profiles",
+  "plugins": [
+    {
+      "name": "claude-sessions",
+      "source": "./",
+      "description": "Installs the claude-sessions command into ~/.local/bin and keeps it updated."
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+# Keep LF endings everywhere: a CRLF shebang ("python3\r") breaks the script on macOS and Linux.
+* text=auto eol=lf
+claude-sessions text eol=lf
+*.py text eol=lf

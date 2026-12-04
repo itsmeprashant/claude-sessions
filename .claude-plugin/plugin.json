@@ -1,0 +1,7 @@
+{
+  "name": "claude-sessions",
+  "description": "Installs the claude-sessions command: one list of your Claude Code sessions across every profile, with search, resume by click and cleanup.",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": "https://github.com/itsmeprashant/claude-sessions"
+}

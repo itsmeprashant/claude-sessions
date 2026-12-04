@@ -1,0 +1,17 @@
+{
+  "description": "Installs or updates the claude-sessions command in ~/.local/bin when Claude Code starts. Set CLAUDE_SESSIONS_NO_INSTALL=1 to turn it off.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/install.py\"; py -3 -I \"${CLAUDE_PLUGIN_ROOT}/install.py\"; exit 0",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

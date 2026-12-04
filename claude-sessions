@@ -1,0 +1,1009 @@
+#!/usr/bin/env -S python3 -I
+"""Browse, search, resume and clean up Claude Code sessions across every
+profile (~/.claude, ~/.claude-*).
+
+Interactive (default in a terminal):
+  claude-sessions                      # full-screen list; click a row or press Enter to resume it
+  claude-sessions login bug            # open with a search already applied
+  Keys: ↑↓/jk move · PgUp/PgDn · Enter or click = resume · / search · p profile · s sort
+        space mark · d delete (marked or current) · c copy resume command · q quit
+
+Printed table (--plain, or when output is piped):
+  claude-sessions --plain --page 2     # 30 per page, row numbers continue
+  claude-sessions --plain -n 50 --sort size
+  claude-sessions --stats              # storage used per profile
+
+Search and filter (work in both modes):
+  login 401            sessions mentioning every word
+  -s "out of memory"   exact phrase
+  --mine               only your own prompts, not Claude's replies (plain mode)
+  -p work              one profile
+  -r my-app           folder contains this
+  --days 2             active in the last 2 days
+  --older-than 60      not touched for 60+ days
+  --sort size          recent (default), oldest or size
+
+Act on rows (plain mode; use the same search/filters/sort you listed with):
+  claude-sessions --resume 3                    # print the command to reopen row 3
+  claude-sessions --delete 3,5,8-10             # move those sessions to the Trash
+  claude-sessions --older-than 90 --delete all  # every matching session
+
+Deleting asks first, skips anything active in the last 10 minutes, and moves
+the files to the Trash (~/.Trash on macOS, ~/.claude-sessions-trash elsewhere),
+so you can restore them until you empty it.
+
+Works on macOS, Linux and Windows. On Windows the full-screen list needs
+`pip install windows-curses`; without it you get a numbered list to pick from.
+"""
+# claude-sessions · MIT License · https://github.com/itsmeprashant/claude-sessions
+import argparse, datetime, glob, json, os, re, shlex, shutil, subprocess, sys, time
+
+__version__ = "1.0.0"
+
+WINDOWS = sys.platform == "win32"
+MACOS = sys.platform == "darwin"
+if WINDOWS:
+    os.system("")  # turns on ANSI colour handling in the Windows console
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")  # never crash on "…" in a non-UTF-8 console
+    except (AttributeError, ValueError):
+        pass
+
+HOME = os.path.expanduser("~")
+ROOT = os.environ.get("CLAUDE_SESSIONS_ROOT", HOME)  # override for testing
+TTY = sys.stdout.isatty()
+BOLD, DIM, OFF = ("\033[1m", "\033[2m", "\033[0m") if TTY else ("", "", "")
+ACTIVE_SECS = 120        # shown as "● active"
+PROTECT_SECS = 600       # never deleted
+SORTS = ("recent", "oldest", "size")
+MOUSE_ON, MOUSE_OFF = "\033[?1000h\033[?1006h", "\033[?1006l\033[?1000l"
+
+
+# ---------- discovery ----------
+
+def profiles():
+    out = {}
+    for d in sorted(glob.glob(os.path.join(ROOT, ".claude*"))):
+        if os.path.isdir(os.path.join(d, "projects")):
+            name = os.path.basename(d).replace(".claude", "").lstrip("-") or "default"
+            out[name] = d
+    return out
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]+", "-", s.lower())
+
+
+def tree_size(p):
+    if os.path.isfile(p):
+        return os.path.getsize(p)
+    total = 0
+    for dp, _, fs in os.walk(p):
+        for f in fs:
+            try:
+                total += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def load_entries(known, a):
+    now = time.time()
+    entries = []
+    for name, d in known.items():
+        if a.profile and a.profile != name:
+            continue
+        for f in glob.glob(os.path.join(d, "projects", "*", "*.jsonl")):
+            try:
+                m = os.path.getmtime(f)
+            except OSError:
+                continue
+            if a.days and now - m > a.days * 86400:
+                continue
+            if a.older_than and now - m < a.older_than * 86400:
+                continue
+            proj = os.path.basename(os.path.dirname(f))
+            if a.repo and norm(a.repo) not in norm(proj):
+                continue
+            entries.append({"mtime": m, "profile": name, "dir": d, "path": f,
+                            "id": os.path.basename(f)[:-6], "proj": proj})
+    for e in entries:
+        e["size"] = tree_size(e["path"]) + tree_size(e["path"][:-6]) + \
+            tree_size(os.path.join(e["dir"], "file-history", e["id"]))
+    return entries
+
+
+def sort_entries(entries, how):
+    key = {"recent": lambda e: -e["mtime"], "oldest": lambda e: e["mtime"], "size": lambda e: -e["size"]}[how]
+    entries.sort(key=key)
+
+
+def session_parts(e):
+    """Every path that belongs to one session."""
+    sid, d = e["id"], e["dir"]
+    parts = [e["path"], e["path"][:-6]]                     # transcript + tool-output folder
+    parts += glob.glob(os.path.join(d, "*", sid + "*"))     # file-history, session-env, todos, debug…
+    parts += glob.glob(os.path.join(d, "security", "*" + sid + "*"))
+    return [p for p in dict.fromkeys(parts) if os.path.lexists(p)]
+
+
+def file_has_all(path, terms):
+    """Case-insensitive: does the file contain every term?"""
+    left = {t.lower().encode("utf-8") for t in terms}
+    keep = max(len(t) for t in left) - 1
+    tail = b""
+    try:
+        with open(path, "rb") as f:
+            while left:
+                block = f.read(1 << 20)
+                if not block:
+                    break
+                chunk = tail + block.lower()
+                left = {t for t in left if t not in chunk}
+                tail = chunk[-keep:] if keep else b""
+    except OSError:
+        return False
+    return not left
+
+
+def grep_all(paths, terms):
+    """Files containing every term. Plain Python: faster than macOS grep -i, and Windows has no grep."""
+    return {p for p in paths if file_has_all(p, terms)} if terms else set(paths)
+
+
+# ---------- reading one session ----------
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def clean(text):
+    """Text from a transcript, safe to print: control characters (ESC included) become spaces,
+    so a quoted web page or file can't send escape sequences to the terminal."""
+    return _CONTROL.sub(" ", text) if text else text
+
+def _scan(lines, st):
+    for line in lines:
+        if '"cwd"' not in line and 'itle"' not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        t = o.get("type")
+        if t == "custom-title":
+            st["custom"] = o.get("customTitle") or st["custom"]
+        elif t == "ai-title":
+            st["title"] = o.get("aiTitle") or st["title"]
+        if o.get("cwd") and not st["cwd"]:
+            st["cwd"] = o["cwd"]
+        if o.get("gitBranch"):
+            st["branch"] = o["gitBranch"]
+
+
+def read_meta(path, head=262144, tail=2097152):
+    """Title, folder and branch from the start and end of the file (fast on big sessions)."""
+    st = {"title": None, "custom": None, "cwd": None, "branch": None}
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size <= head + tail:
+                _scan(f.read().decode("utf-8", "replace").splitlines(), st)
+            else:
+                _scan(f.read(head).decode("utf-8", "replace").splitlines()[:-1], st)
+                f.seek(size - tail)
+                _scan(f.read().decode("utf-8", "replace").splitlines()[1:], st)
+    except OSError:
+        pass
+    return {"title": clean(st["custom"] or st["title"]) or ("(untitled)" if st["cwd"] else "(empty)"),
+            "cwd": st["cwd"], "branch": clean(st["branch"]) or "-"}
+
+
+def message_text(o):
+    if o.get("isMeta") or o.get("isSidechain") or o.get("isCompactSummary"):
+        return None
+    c = (o.get("message") or {}).get("content")
+    if isinstance(c, str):
+        text = c
+    elif isinstance(c, list):
+        text = "\n".join(p.get("text", "") for p in c
+                         if isinstance(p, dict) and p.get("type") == "text")
+    else:
+        return None
+    text = text.strip()
+    if not text or text.startswith(("<local-command", "<command-", "<system-reminder", "<task-notification")):
+        return None
+    return text
+
+
+def search_session(path, terms, mine_only=False):
+    """Full read: does every term appear in the title/folder/branch or a real message?
+    Returns (matched, (who, text) snippet or None)."""
+    meta = read_meta(path)
+    found = {x for x in terms if x in " ".join((meta["title"], meta["cwd"] or "", meta["branch"])).lower()}
+    snippets = []
+    try:
+        with open(path, "r", errors="replace") as f:
+            for line in f:
+                if '"type":"user"' not in line and '"type":"assistant"' not in line:
+                    continue
+                low = line.lower()
+                if not any(t in low for t in terms):
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if mine_only and o.get("type") != "user":
+                    continue
+                text = message_text(o)
+                if text:
+                    hit = {x for x in terms if x in text.lower()}
+                    if hit:
+                        found |= hit
+                        snippets.append((o.get("type"), text, hit))
+    except OSError:
+        return False, None
+    snippets.sort(key=lambda x: (-len(x[2]), x[0] != "user"))
+    return found == set(terms), (snippets[0][:2] if snippets else None)
+
+
+# ---------- formatting ----------
+
+def human(n):
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024 or unit == "G":
+            return f"{n:.0f}{unit}" if unit in ("B", "K") else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def ago(ts):
+    s = time.time() - ts
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n)}{unit} ago"
+    return "now"
+
+
+def short(p, width):
+    return p if len(p) <= width else "…" + p[-(width - 1):]
+
+
+def path_of(e):
+    if e.get("cwd"):
+        return clean(e["cwd"].replace(HOME, "~", 1))
+    return f"({clean(e['proj'])})"
+
+
+def when_of(e):
+    return "● active" if e["mtime"] > time.time() - ACTIVE_SECS else ago(e["mtime"])
+
+
+def fit(s, w):
+    return s if len(s) <= w else s[:max(w - 1, 0)] + "…"
+
+
+def flat_snippet(text, terms, width=110):
+    flat = " ".join(clean(text).split())
+    low = flat.lower()
+    pos = min((low.find(t) for t in terms if t in low), default=0)
+    start = max(0, pos - 35)
+    out = ("…" if start else "") + flat[start:start + width]
+    return out + ("…" if start + width < len(flat) else "")
+
+
+def resume_cmd(e):
+    """The command to type yourself: PowerShell on Windows, sh/bash/zsh elsewhere."""
+    if _CONTROL.search(e["cwd"] + e["dir"]):
+        return "(this session's folder name contains control characters; resume it from the list instead)"
+    if WINDOWS:
+        q = lambda x: "'" + x.replace("'", "''") + "'"
+        env = ("Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue; " if e["profile"] == "default"
+               else f"$env:CLAUDE_CONFIG_DIR={q(e['dir'])}; ")
+        return f"Set-Location {q(e['cwd'])}; {env}claude --resume {e['id']}"
+    env = "" if e["profile"] == "default" else f"CLAUDE_CONFIG_DIR={shlex.quote(e['dir'])} "
+    return f"cd {shlex.quote(e['cwd'])} && {env}claude --resume {e['id']}"
+
+
+def copy_text(text):
+    """Put text on the clipboard. Returns False when no clipboard tool is available."""
+    if MACOS:
+        tools = [["pbcopy"]]
+    elif WINDOWS:
+        tools = [["clip"]]
+    else:
+        tools = [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    for cmd in tools:
+        if shutil.which(cmd[0]):
+            try:
+                data = text.encode("utf-16-le") if WINDOWS else text.encode("utf-8")
+                subprocess.run(cmd, input=data, check=True, timeout=5,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return False
+
+
+def ensure_meta(e):
+    if "title" not in e:
+        e.update(read_meta(e["path"]))
+
+
+# ---------- delete ----------
+
+def trash_dir():
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bases = [os.path.join(ROOT, ".Trash")] if MACOS else []
+    for base in bases + [os.path.join(ROOT, ".claude-sessions-trash")]:
+        dest = os.path.join(base, f"claude-sessions-{stamp}")
+        try:
+            os.makedirs(dest, exist_ok=True)
+            return dest
+        except OSError:
+            continue
+    raise OSError("could not create a Trash folder")
+
+
+def move_to_trash(chosen):
+    """Move sessions to the Trash. Returns (destination, errors)."""
+    dest, errors = trash_dir(), []
+    for e in chosen:
+        for p in session_parts(e):
+            target = os.path.join(dest, e["profile"], os.path.relpath(p, e["dir"]))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            try:
+                shutil.move(p, target)
+            except OSError as err:
+                errors.append(f"{p}: {err}")
+    return dest, errors
+
+
+def split_protected(chosen):
+    cut = time.time() - PROTECT_SECS
+    return [e for e in chosen if e["mtime"] <= cut], [e for e in chosen if e["mtime"] > cut]
+
+
+# ---------- plain mode ----------
+
+def parse_rows(spec):
+    if spec == "all":
+        return "all"
+    rows = set()
+    for part in spec.split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        if not m:
+            sys.exit(f"bad row list {spec!r}; use e.g. 3,5,8-10 or all")
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        rows.update(range(min(lo, hi), max(lo, hi) + 1))
+    return sorted(rows)
+
+
+def print_table(items, start_no, terms):
+    print(f"{'#':>4}  {'PROFILE':<8} {'LAST ACTIVE':<11} {'TITLE':<45} {'SIZE':>6}  {'BRANCH':<20} PATH")
+    for i, e in enumerate(items, start_no):
+        print(f"{i:>4}  {e['profile']:<8} {when_of(e):<11} {fit(e['title'], 45):<45} "
+              f"{human(e['size']):>6}  {short(e['branch'], 20):<20} {path_of(e)}")
+        if terms and e.get("snippet"):
+            who, text = e["snippet"]
+            snip = flat_snippet(text, terms)
+            if TTY:
+                for t in sorted(terms, key=len, reverse=True):
+                    snip = re.sub(re.escape(t), lambda m: BOLD + m.group(0) + OFF + DIM, snip, flags=re.I)
+            print(f"      {DIM}{'you' if who == 'user' else 'claude'}: {snip}{OFF}")
+
+
+def next_cmd(page):
+    args, skip = [], False
+    for x in sys.argv[1:]:
+        if skip:
+            skip = False
+            continue
+        if x == "--page":
+            skip = True
+            continue
+        if x.startswith("--page="):
+            continue
+        args.append(x if re.fullmatch(r"[\w./,:=@+-]+", x) else repr(x))
+    return "claude-sessions " + " ".join(args + ["--page", str(page)])
+
+
+def stats(entries):
+    now = time.time()
+    by = {}
+    for e in entries:
+        p = by.setdefault(e["profile"], {"n": 0, "size": 0, "old30": 0, "old90": 0, "oldest": now, "newest": 0})
+        p["n"] += 1
+        p["size"] += e["size"]
+        age = now - e["mtime"]
+        if age > 30 * 86400:
+            p["old30"] += e["size"]
+        if age > 90 * 86400:
+            p["old90"] += e["size"]
+        p["oldest"] = min(p["oldest"], e["mtime"])
+        p["newest"] = max(p["newest"], e["mtime"])
+    print(f"{'PROFILE':<9} {'SESSIONS':>8} {'SIZE':>8} {'>30 DAYS':>9} {'>90 DAYS':>9}  {'NEWEST':<10} OLDEST")
+    tot = {"n": 0, "size": 0, "old30": 0, "old90": 0}
+    for name, p in sorted(by.items(), key=lambda kv: -kv[1]["size"]):
+        print(f"{name:<9} {p['n']:>8} {human(p['size']):>8} {human(p['old30']):>9} {human(p['old90']):>9}  "
+              f"{ago(p['newest']):<10} {ago(p['oldest'])}")
+        for k in tot:
+            tot[k] += p[k]
+    print(f"{'TOTAL':<9} {tot['n']:>8} {human(tot['size']):>8} {human(tot['old30']):>9} {human(tot['old90']):>9}")
+    print(f"{DIM}Sizes include each session's tool outputs and undo history.{OFF}")
+
+
+def plain(a, entries, terms):
+    def collect(limit):
+        out = []
+        for e in entries:
+            if limit is not None and len(out) >= limit:
+                return out, False
+            if terms:
+                ok, snip = search_session(e["path"], terms, a.mine)
+                if not ok:
+                    continue
+                e["snippet"] = snip
+            out.append(e)
+        return out, True
+
+    if a.resume or a.delete:
+        want = "all" if a.delete == "all" else (parse_rows(a.delete) if a.delete else [a.resume])
+        rows, _ = collect(None if want == "all" else max(want))
+        for i, e in enumerate(rows, 1):
+            e["no"] = i
+        missing = [] if want == "all" else [i for i in want if i > len(rows)]
+        if missing:
+            sys.exit(f"no row(s) {missing}: pass the same search/filters/sort you listed with")
+        picked = rows if want == "all" else [rows[i - 1] for i in want]
+        for e in picked:
+            ensure_meta(e)
+        if a.resume:
+            e = picked[0]
+            if not e.get("cwd"):
+                sys.exit("that session is empty; nothing to resume")
+            print(resume_cmd(e))
+            return
+        chosen, skipped = split_protected(picked)
+        for e in skipped:
+            print(f"skip  #{e['no']} {e['title'][:50]} — active in the last 10 minutes")
+        if not chosen:
+            print("nothing to delete")
+            return
+        total = sum(e["size"] for e in chosen)
+        print(f"\nWill move {len(chosen)} session(s), {human(total)}, to the Trash:")
+        for e in chosen[:25]:
+            print(f"  #{e['no']:<4} {e['profile']:<8} {ago(e['mtime']):<9} {human(e['size']):>6}  {e['title'][:60]}")
+        if len(chosen) > 25:
+            print(f"  … and {len(chosen) - 25} more")
+        if not a.yes:
+            if not sys.stdin.isatty():
+                sys.exit("not a terminal: re-run with --yes to confirm")
+            try:
+                answer = input("Proceed? [y/N] ")
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                print("cancelled")
+                return
+        dest, errors = move_to_trash(chosen)
+        for err in errors:
+            print(f"  could not move {err}")
+        print(f"Moved {len(chosen)} session(s), {human(total)}, to {dest.replace(HOME, '~')}")
+        print(f"{DIM}To restore one, move its files from there back into the profile folder "
+              f"(paths are kept). Empty the Trash to free the space.{OFF}")
+        return
+
+    start = (a.page - 1) * a.n
+    rows, exhausted = collect(start + a.n + 1)
+    has_next = len(rows) > start + a.n
+    page = rows[start:start + a.n]
+    if not page:
+        print(("no matching sessions" if terms else "no sessions found") if a.page == 1
+              else f"page {a.page} is past the end")
+        return
+    for e in page:
+        ensure_meta(e)
+    print_table(page, start + 1, terms)
+    lo, hi = start + 1, start + len(page)
+    if terms and not exhausted:
+        where = f"Rows {lo}–{hi} · page {a.page} · more matches"
+    else:
+        total = len(rows) if terms else len(entries)
+        size = sum(e["size"] for e in (rows if terms else entries))
+        where = f"Rows {lo}–{hi} of {total} · page {a.page}/{-(-total // a.n)} · {human(size)} in all {total}"
+    print(f"\n{DIM}{where}{OFF}")
+    if has_next:
+        print(f"{DIM}Next: {next_cmd(a.page + 1)}{OFF}")
+
+
+# ---------- interactive mode ----------
+
+class UI:
+    LIST_TOP = 2  # header + column titles
+
+    def __init__(self, scr, entries, known, a, terms):
+        import curses
+        self.c, self.scr = curses, scr
+        self.all = entries
+        self.known = list(known)
+        self.profile = a.profile          # None = all
+        self.sort = a.sort
+        self.terms = terms
+        self.hits = None                  # set of paths matching the search, or None
+        self.marks = set()
+        self.sel = self.top = 0
+        self.status = ""
+        self.snip_cache = {}
+        self.result = None
+        curses.curs_set(0)
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        if WINDOWS:
+            # windows-curses (PDCurses) reads the console's own mouse events.
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        else:
+            # Mouse: parsed here rather than by ncurses, because macOS's ncurses drops
+            # wheel-down events. Ask the terminal for SGR (1006) click/wheel reports.
+            curses.mousemask(0)
+            sys.stdout.write(MOUSE_ON)
+            sys.stdout.flush()
+        self.colors = {}
+        if curses.has_colors():
+            pal = [curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_MAGENTA,
+                   curses.COLOR_YELLOW, curses.COLOR_BLUE, curses.COLOR_RED]
+            for i, name in enumerate(self.known):
+                curses.init_pair(i + 1, pal[i % len(pal)], -1)
+                self.colors[name] = curses.color_pair(i + 1)
+        scr.keypad(True)
+        self.view = []
+        if terms:
+            self.run_search(terms)
+        self.refresh_view()
+
+    # --- data ---
+    def refresh_view(self):
+        v = [e for e in self.all if (not self.profile or e["profile"] == self.profile)
+             and (self.hits is None or e["path"] in self.hits)]
+        sort_entries(v, self.sort)
+        self.view = v
+        self.sel = min(self.sel, max(len(v) - 1, 0))
+
+    def run_search(self, terms):
+        self.terms = terms
+        if not terms:
+            self.hits = None
+            return
+        self.flash(f"Searching for {' '.join(terms)}…")
+        self.hits = grep_all([e["path"] for e in self.all], terms)
+        self.snip_cache.clear()
+        self.status = ""
+
+    def flash(self, msg):
+        self.status = msg
+        self.draw()
+        self.scr.refresh()
+
+    # --- drawing ---
+    def rows_h(self):
+        return max(self.scr.getmaxyx()[0] - self.LIST_TOP - 3, 1)
+
+    def put(self, y, x, s, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w - 1:
+            try:
+                self.scr.addnstr(y, x, s, w - 1 - x, attr)
+            except self.c.error:
+                pass
+
+    def draw(self):
+        c, scr = self.c, self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        n = len(self.view)
+        size = human(sum(e["size"] for e in self.view))
+        head = f" Claude sessions · {n} · {size} · profile: {self.profile or 'all'} · sort: {self.sort}"
+        if self.terms:
+            head += f" · search: {' '.join(self.terms)}"
+        if self.marks:
+            head += f" · {len(self.marks)} marked"
+        self.put(0, 0, head.ljust(w), c.A_REVERSE | c.A_BOLD)
+        cols = f"   {'PROFILE':<8} {'ACTIVE':<9} {'TITLE':<40} {'SIZE':>6}  {'BRANCH':<18} PATH"
+        self.put(1, 0, cols, c.A_BOLD)
+
+        rh = self.rows_h()
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + rh:
+            self.top = self.sel - rh + 1
+        for i in range(rh):
+            idx = self.top + i
+            if idx >= n:
+                break
+            e = self.view[idx]
+            ensure_meta(e)
+            mark = "✓" if e["path"] in self.marks else " "
+            y = self.LIST_TOP + i
+            selected = idx == self.sel
+            base = c.A_REVERSE if selected else 0
+            if selected:
+                self.put(y, 0, " " * (w - 1), base)
+            self.put(y, 0, f" {mark} ", base | c.A_BOLD)
+            self.put(y, 3, f"{e['profile']:<8}", base | self.colors.get(e["profile"], 0))
+            rest = (f" {when_of(e):<9} {fit(e['title'], 40):<40} {human(e['size']):>6}  "
+                    f"{fit(e['branch'], 18):<18} ")
+            self.put(y, 11, rest, base)
+            self.put(y, 11 + len(rest), path_of(e), base | (0 if selected else c.A_DIM))
+        if not n:
+            self.put(self.LIST_TOP + 1, 3, "no sessions match" if self.terms else "no sessions found")
+
+        # detail lines
+        if n:
+            e = self.view[self.sel]
+            self.put(h - 3, 0, f" {e['profile']} · {e['id']} · {path_of(e)}", c.A_DIM)
+            if self.terms:
+                self.put(h - 2, 0, " " + self.snippet_for(e), c.A_DIM)
+        keys = " Enter/click resume · / search · p profile · s sort · space mark · d delete · c copy · q quit"
+        self.put(h - 1, 0, (" " + self.status) if self.status else keys,
+                 c.A_BOLD if self.status else c.A_DIM)
+
+    def snippet_for(self, e):
+        key = e["path"]
+        if key not in self.snip_cache:
+            if e["size"] > 64 * 1024 * 1024:
+                self.snip_cache[key] = "(large session: excerpt skipped)"
+            else:
+                ok, snip = search_session(e["path"], self.terms)
+                if snip:
+                    who, text = snip
+                    self.snip_cache[key] = f"{'you' if who == 'user' else 'claude'}: {flat_snippet(text, self.terms, 160)}"
+                else:
+                    self.snip_cache[key] = "(matched in the title, folder or tool output)"
+        return self.snip_cache[key]
+
+    # --- input helpers ---
+    def prompt(self, label, initial=""):
+        c, scr = self.c, self.scr
+        buf = initial
+        c.curs_set(1)
+        try:
+            while True:
+                h, w = scr.getmaxyx()
+                self.put(h - 1, 0, " " * (w - 1))
+                self.put(h - 1, 0, f" {label}{buf}", c.A_BOLD)
+                scr.move(h - 1, min(len(label) + len(buf) + 1, w - 2))
+                ch = scr.get_wch()
+                if ch in ("\n", "\r", c.KEY_ENTER):
+                    return buf
+                if ch == "\x1b":
+                    return None
+                if ch in (c.KEY_BACKSPACE, "\x7f", "\b"):
+                    buf = buf[:-1]
+                elif ch == "\x15":  # ctrl-u
+                    buf = ""
+                elif isinstance(ch, str) and ch.isprintable():
+                    buf += ch
+        finally:
+            c.curs_set(0)
+
+    def confirm(self, msg):
+        h, w = self.scr.getmaxyx()
+        self.put(h - 1, 0, " " * (w - 1))
+        self.put(h - 1, 0, f" {msg} [y/N] ", self.c.A_BOLD)
+        ch = self.scr.get_wch()
+        return ch in ("y", "Y")
+
+    # --- actions ---
+    def resume(self, e):
+        if not e.get("cwd"):
+            self.status = "That session is empty; nothing to resume."
+        elif not os.path.isdir(e["cwd"]):
+            self.status = f"Folder no longer exists: {path_of(e)}"
+        else:
+            self.result = ("resume", e)
+
+    def delete(self):
+        chosen = [e for e in self.view if e["path"] in self.marks] or ([self.view[self.sel]] if self.view else [])
+        chosen, skipped = split_protected(chosen)
+        if not chosen:
+            self.status = "Can't delete a session active in the last 10 minutes." if skipped else ""
+            return
+        total = human(sum(e["size"] for e in chosen))
+        what = f"“{fit(chosen[0].get('title', ''), 40)}”" if len(chosen) == 1 else f"{len(chosen)} sessions"
+        extra = f" (skipping {len(skipped)} active)" if skipped else ""
+        if not self.confirm(f"Move {what}, {total}, to the Trash?{extra}"):
+            self.status = "Cancelled."
+            return
+        try:
+            dest, errors = move_to_trash(chosen)
+        except OSError as err:
+            self.status = f"Delete failed: {err}"
+            return
+        gone = {e["path"] for e in chosen}
+        self.all = [e for e in self.all if e["path"] not in gone]
+        self.marks -= gone
+        self.refresh_view()
+        self.status = (f"Moved {len(chosen)} session(s), {total}, to {dest.replace(HOME, '~')}"
+                       + (f" · {len(errors)} file(s) could not move" if errors else ""))
+
+    def copy(self, e):
+        if not e.get("cwd"):
+            self.status = "That session is empty; nothing to resume."
+            return
+        self.status = ("Resume command copied to the clipboard." if copy_text(resume_cmd(e))
+                       else resume_cmd(e))
+
+    def loop(self):
+        c = self.c
+        while self.result is None:
+            self.draw()
+            try:
+                ch = self.scr.get_wch()
+            except KeyboardInterrupt:
+                return None
+            n = len(self.view)
+            rh = self.rows_h()
+            if ch == c.KEY_MOUSE and WINDOWS:
+                self.on_native_mouse(n, rh)
+                continue
+            if ch == c.KEY_MOUSE:
+                # Some terminfo entries (e.g. xterm-ghostty) make ncurses swallow the
+                # "ESC [<" prefix of an SGR report even with mousemask(0): read the rest.
+                self.on_mouse("[<" + self.read_escape(until="Mm"), n, rh)
+                continue
+            if ch == "\x1b":
+                seq = self.read_escape()
+                if seq.startswith("[<"):
+                    self.on_mouse(seq, n, rh)
+                    continue
+                if seq:            # some other key sequence we don't use
+                    continue
+            self.status = ""
+            if ch in ("q", "Q"):
+                return None
+            if ch == "\x1b":
+                if self.terms:
+                    self.run_search([])
+                    self.refresh_view()
+                    continue
+                return None
+            if ch in (c.KEY_DOWN, "j"):
+                self.sel = min(self.sel + 1, n - 1)
+            elif ch in (c.KEY_UP, "k"):
+                self.sel = max(self.sel - 1, 0)
+            elif ch == c.KEY_NPAGE:
+                self.sel = min(self.sel + rh, n - 1)
+            elif ch == c.KEY_PPAGE:
+                self.sel = max(self.sel - rh, 0)
+            elif ch in (c.KEY_HOME, "g"):
+                self.sel = 0
+            elif ch in (c.KEY_END, "G"):
+                self.sel = max(n - 1, 0)
+            elif ch in ("\n", "\r", c.KEY_ENTER) and n:
+                self.resume(self.view[self.sel])
+            elif ch == " " and n:
+                p = self.view[self.sel]["path"]
+                self.marks.symmetric_difference_update({p})
+                self.sel = min(self.sel + 1, n - 1)
+            elif ch == "d" and n:
+                self.delete()
+            elif ch == "c" and n:
+                self.copy(self.view[self.sel])
+            elif ch == "/":
+                q = self.prompt("Search: ", " ".join(self.terms))
+                if q is not None:
+                    self.run_search(list(dict.fromkeys(t.lower() for t in q.split() if t)))
+                    self.sel = self.top = 0
+                    self.refresh_view()
+            elif ch == "p":
+                opts = [None] + self.known
+                self.profile = opts[(opts.index(self.profile) + 1) % len(opts)]
+                self.sel = self.top = 0
+                self.refresh_view()
+            elif ch == "s":
+                self.sort = SORTS[(SORTS.index(self.sort) + 1) % len(SORTS)]
+                self.sel = self.top = 0
+                self.refresh_view()
+        return self.result
+
+    def read_escape(self, until=None):
+        """After ESC: the rest of an escape sequence, or '' for a lone Esc key.
+        With `until`, read up to and including one of those characters."""
+        seq = ""
+        self.scr.timeout(30)
+        try:
+            while len(seq) < 32:
+                try:
+                    ch = self.scr.get_wch()
+                except self.c.error:
+                    break
+                if not isinstance(ch, str):
+                    break
+                seq += ch
+                if until:
+                    if ch in until:
+                        break
+                elif seq[0] not in "[O" or (len(seq) > 1 and (ch.isalpha() or ch == "~")):
+                    break
+        finally:
+            self.scr.timeout(-1)
+        return seq
+
+    def on_native_mouse(self, n, rh):
+        c = self.c
+        try:
+            _, x, y, _, bstate = c.getmouse()
+        except c.error:
+            return
+        up = getattr(c, "BUTTON4_PRESSED", 0)
+        down = getattr(c, "BUTTON5_PRESSED", 0x200000)
+        if bstate & up:
+            self.sel = max(self.sel - 3, 0)
+        elif bstate & down:
+            self.sel = min(self.sel + 3, n - 1)
+        elif bstate & (c.BUTTON1_CLICKED | c.BUTTON1_PRESSED | c.BUTTON1_RELEASED):
+            idx = self.top + (y - self.LIST_TOP)
+            if self.LIST_TOP <= y < self.LIST_TOP + rh and 0 <= idx < n:
+                self.sel = idx
+                self.resume(self.view[idx])
+
+    def on_mouse(self, seq, n, rh):
+        m = re.fullmatch(r"\[<(\d+);(\d+);(\d+)([Mm])", seq)
+        if not m:
+            return
+        b, x, y, kind = int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1, m.group(4)
+        if kind != "M":
+            return
+        if b == 64:
+            self.sel = max(self.sel - 3, 0)
+        elif b == 65:
+            self.sel = min(self.sel + 3, n - 1)
+        elif b == 0:
+            idx = self.top + (y - self.LIST_TOP)
+            if self.LIST_TOP <= y < self.LIST_TOP + rh and 0 <= idx < n:
+                self.sel = idx
+                self.resume(self.view[idx])
+
+
+def interactive(entries, known, a, terms):
+    try:
+        if os.environ.get("CLAUDE_SESSIONS_SIMPLE"):
+            raise ImportError
+        import curses, locale
+    except ImportError:
+        e = simple_picker(entries, a, terms)
+    else:
+        locale.setlocale(locale.LC_ALL, "")
+        os.environ.setdefault("ESCDELAY", "25")
+        try:
+            result = curses.wrapper(lambda scr: UI(scr, entries, known, a, terms).loop())
+        finally:
+            if not WINDOWS:
+                sys.stdout.write(MOUSE_OFF)
+                sys.stdout.flush()
+        e = result[1] if result else None
+    if e:
+        launch(e)
+
+
+def simple_picker(entries, a, terms):
+    """Numbered list for terminals without curses (Windows without windows-curses)."""
+    if WINDOWS:
+        print(f"{DIM}Tip: `pip install windows-curses` for the full-screen list with mouse support.{OFF}\n")
+    rows = [e for e in entries if not a.profile or e["profile"] == a.profile]
+    if terms:
+        keep = grep_all([e["path"] for e in rows], terms)
+        rows = [e for e in rows if e["path"] in keep]
+    sort_entries(rows, a.sort)
+    if not rows:
+        print("no matching sessions" if terms else "no sessions found")
+        return None
+    per, page = 20, 0
+    while True:
+        chunk = rows[page * per:(page + 1) * per]
+        for e in chunk:
+            ensure_meta(e)
+        print_table(chunk, page * per + 1, [])
+        last = (page + 1) * per >= len(rows)
+        more = "" if last else ", Enter for more"
+        try:
+            ans = input(f"\nRow to resume (1-{len(rows)}){more}, q to quit: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if ans in ("q", "quit", "exit"):
+            return None
+        if not ans:
+            if last:
+                return None
+            page += 1
+            continue
+        if ans.isdigit() and 1 <= int(ans) <= len(rows):
+            e = rows[int(ans) - 1]
+            if not e.get("cwd"):
+                print("That session is empty; nothing to resume.")
+            elif not os.path.isdir(e["cwd"]):
+                print(f"Folder no longer exists: {path_of(e)}")
+            else:
+                return e
+        else:
+            print("Type a row number, Enter or q.")
+
+
+def launch(e):
+    """Start `claude --resume` in the session's folder with the session's profile."""
+    env = dict(os.environ)
+    if e["profile"] == "default" and os.path.realpath(e["dir"]) == os.path.realpath(os.path.join(HOME, ".claude")):
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = e["dir"]
+    print(f"Resuming “{e['title']}” ({e['profile']}) in {path_of(e)}")
+    name = os.environ.get("CLAUDE_SESSIONS_CLAUDE", "claude")  # override for testing
+    claude = shutil.which(name) or name   # finds claude.exe / claude.cmd on Windows
+    try:
+        if WINDOWS:   # Windows has no exec: run claude and pass its exit code on
+            try:
+                rc = subprocess.call([claude, "--resume", e["id"]], cwd=e["cwd"], env=env)
+            except KeyboardInterrupt:
+                rc = 130
+            sys.exit(rc)
+        os.chdir(e["cwd"])
+        os.execve(claude, [claude, "--resume", e["id"]], env) if os.path.isabs(claude) \
+            else os.execvpe(claude, [claude, "--resume", e["id"]], env)
+    except OSError as err:
+        sys.exit(f"could not start claude: {err}\nRun it yourself: {resume_cmd(e)}")
+
+
+# ---------- main ----------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("words", nargs="*", help="search words (all must match)")
+    ap.add_argument("-s", "--search", action="append", default=[], help="phrase to search for")
+    ap.add_argument("--plain", action="store_true", help="print a table instead of the interactive view")
+    ap.add_argument("-n", type=int, default=30, help="rows per page in plain mode (default 30)")
+    ap.add_argument("--page", type=int, default=1)
+    ap.add_argument("--sort", choices=SORTS, default="recent")
+    ap.add_argument("-p", "--profile")
+    ap.add_argument("-r", "--repo", help="folder path contains this")
+    ap.add_argument("--days", type=float, help="active in the last N days")
+    ap.add_argument("--older-than", type=float, metavar="DAYS", help="not active for N+ days")
+    ap.add_argument("--mine", action="store_true", help="search only your prompts (plain mode)")
+    ap.add_argument("--stats", action="store_true", help="storage per profile")
+    ap.add_argument("--resume", type=int, metavar="ROW", help="print the resume command for ROW")
+    ap.add_argument("--delete", metavar="ROWS", help="move rows to the Trash: 3,5,8-10 or all")
+    ap.add_argument("--yes", action="store_true", help="skip the delete confirmation")
+    ap.add_argument("--version", action="version", version=f"claude-sessions {__version__}")
+    a = ap.parse_args()
+    if a.n < 1 or a.page < 1:
+        sys.exit("-n and --page must be at least 1")
+
+    terms = list(dict.fromkeys(t.lower() for t in a.words + a.search if t.strip()))
+    known = profiles()
+    if a.profile and a.profile not in known:
+        sys.exit(f"unknown profile {a.profile!r}; have: {', '.join(known)}")
+
+    use_ui = (sys.stdin.isatty() and sys.stdout.isatty() and not a.plain and not a.resume
+              and not a.delete and not a.stats and a.page == 1 and not a.mine)
+    if use_ui:  # load every profile; -p only sets the starting filter, so `p` can switch
+        return interactive(load_entries(known, argparse.Namespace(**{**vars(a), "profile": None})),
+                           known, a, terms)
+
+    entries = load_entries(known, a)
+    if a.stats:
+        if terms:
+            keep = grep_all([e["path"] for e in entries], terms)
+            entries = [e for e in entries if e["path"] in keep]
+        return stats(entries)
+
+    if terms:
+        keep = grep_all([e["path"] for e in entries], terms)
+        entries = [e for e in entries if e["path"] in keep]
+    sort_entries(entries, a.sort)
+    plain(a, entries, terms)
+
+
+if __name__ == "__main__":
+    main()
